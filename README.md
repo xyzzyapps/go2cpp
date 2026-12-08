@@ -2,242 +2,123 @@
 
 Compiles Go to native executables via C++20.
 
-One of the goals is for the compiler to be able to compile itself.
+go2cpp translates a Go program into a single C++20 translation unit and
+links it with a C++ compiler. It is not meant to convert entire existing Go
+programs, but to help port parts of them to C++, or to write programs from
+scratch in Go and continuously check that they still compile as C++.
 
-The intended use is not to convert entire existing Go programs to C++, but to help port parts of it to C++, or perhaps write programs from scratch and continually check that the program can be converted and compiled as C++.
-
-## Known issues
-
-* Only works with simple code samples, for now.
-* Very few functions from the Go standard library are implemented. The ideal would be to be able to compile the official Go standard library.
-
-Imports of local packages are supported: they are transpiled into the same single translation unit with qualifier-prefixed identifiers. Standard library imports are handled by trigger-based shims. See DIFFERENCES.md for the full comparison between Go and the code go2cpp generates.
+The compiler is built on Go's own `go/parser` and `go/types`, so it
+understands real Go syntax and resolves names semantically. The input
+language level is Go before generics (Go 1.17 syntax).
 
 ## Features and limitations
 
-* Pretty fast.
-* Simple to use.
-* Few dependencies (for compiling `go2cpp`, only the go compiler is needed).
-* Low complexity.
-* Short source code.
+- Full Go parsing and type checking; clear diagnostics for unsupported
+  constructs (generics, goroutines, channels, select, cgo).
+- Boehm garbage collector for the generated code (Go-like memory
+  management without manual `delete`).
+- `[]T` slices keep Go semantics: shared backing array, `len`, `cap`,
+  `append`, slicing expressions.
+- Interfaces via fat pointers (data + interface table with Go-style
+  dynamic dispatch).
+- FFI in both directions with `//go:extern` and `//go:export` directives.
+- Only a small part of the standard library is implemented (see below).
+- No goroutines, channels or `select`: they are rejected at compile time.
 
 ## Required dependencies
 
-* `g++` with support for C++20 is used for compiling the generated C++ code.
-  The C++ compiler can be overridden with the `CXX` environment variable,
-  for example `CXX=clang++`. On Windows with MSYS2/MinGW toolchains, point
-  `CXX` to the full compiler path, for example
-  `C:\msys64\ucrt64\bin\clang++.exe`.
-* `clang-format` is used for formatting the generated C++ code (optional,
-  the unformatted code is used if it is not available).
+Building the compiler:
+- the Go toolchain (no third-party Go modules).
 
-## Installation
+Running the generated code:
+- `g++` (or `clang++`) with C++20 support, plus the Boehm GC library
+  (`libgc`). On MSYS2: `mingw-w64-ucrt-x86_64-gc`.
+- `clang-format` is optional; without it the generated C++ is printed
+  unformatted.
 
-    go install github.com/xyproto/go2cpp@latest
+The C++ compiler is `g++` by default and can be overridden with `CXX`, for
+example `CXX=clang++` or, on Windows, the full path
+`C:\msys64\ucrt64\bin\g++.exe`.
 
-Then `~/go/bin/go2cpp` should be available (unless GOPATH points somewhere else).
+## Build
+
+    go build
 
 ## Usage
 
-Compile to executable:
-
-    go2cpp main.go -o main
-
-Output what the intermediate C++20 code looks like:
+Print the generated C++ for a Go file:
 
     go2cpp main.go
 
-## Calling C++ functions
+Compile and link an executable:
 
-A package-level raw string constant named `cpp` is emitted verbatim into
-the generated C++ program. Go functions whose names are declared in it are
-not transpiled — the C++ definitions are used instead, so the Go versions
-below only serve as fallbacks when running the program with `go run`:
+    go2cpp main.go -o main
 
-```go
-const cpp = `
-#include <cmath>
-auto cppSqrt(double x) -> double { return std::sqrt(x); }
-`
+Skip clang-format:
 
-func cppSqrt(x float64) float64 {
-	return math.Sqrt(x)
-}
+    go2cpp main.go -O
 
-func main() {
-	println(cppSqrt(2))
-}
-```
+Read Go from stdin:
 
-This works together with local package imports; each package file can have
-its own `const cpp` block. See DIFFERENCES.md for the exact rules.
+    cat main.go | go2cpp
 
-## Example transformations
+## Calling C and exposing Go
 
-**Go input:**
+`//go:extern` on a bodyless function declaration calls a C function. Go
+`string` becomes `const char*`, `int` becomes C `int`.
 
 ```go
-// Multiple return
-package main
-
-import (
-    "fmt"
-)
-
-func addsub(x int) (a, b int) {
-    return x + 2, x - 2
-}
-
-func main() {
-    y, z := addsub(4)
-    fmt.Println("y =", y)
-    fmt.Println("z =", z)
-}
+//go:extern
+func puts(s string) int
 ```
 
-**C++ output:**
-
-```c++
-#include <iostream>
-#include <tuple>
-
-// Multiple return
-
-auto addsub(int x) -> std::tuple<int, int>
-{
-    return std::tuple<int, int>{ x + 2, x - 2 };
-}
-
-auto main() -> int
-{
-    auto [y, z] = addsub(4);
-    std::cout << "y ="
-              << " " << y << std::endl;
-    std::cout << "z ="
-              << " " << z << std::endl;
-    return 0;
-}
-```
-
-**Go input:**
+`//go:export` emits an `extern "C"` wrapper with C-compatible types:
 
 ```go
-package main
-
-import (
-    "fmt"
-)
-
-func main() {
-    m := map[string]string{"first": "hi", "second": "you", "third": "there"}
-    first := true
-    for k, v := range m {
-        if first {
-            first = false
-        } else {
-            fmt.Print(" ")
-        }
-        fmt.Print(k + v)
-    }
-    fmt.Println()
-}
+//go:export
+func Add(a, b int) int { return a + b }
 ```
 
-**C++ output:**
+This is go2cpp's own FFI, deliberately different from cgo: no `import "C"`,
+no preamble parsing, just directives on ordinary Go declarations.
 
-```c++
-#include <iostream>
-#include <string>
-#include <unordered_map>
+Extra libraries are linked with `//go:link`:
 
-template <typename T> void _format_output(std::ostream& out, T x)
-{
-    if constexpr (std::is_same<T, bool>::value) {
-        out << std::boolalpha << x << std::noboolalpha;
-    } else if constexpr (std::is_integral<T>::value) {
-        out << static_cast<int>(x);
-    } else {
-        out << x;
-    }
-}
+```go
+//go:link -lraylib
 
-auto main() -> int
-{
-    std::unordered_map<std::string, std::string> m{ { "first", "hi" }, { "second", "you" },
-        { "third", "there" } };
-    auto first = true;
-    for (const auto& [k, v] : m) {
-        if (first) {
-            first = false;
-        } else {
-            std::cout << " ";
-        }
-
-        _format_output(std::cout, k + v);
-    }
-
-    std::cout << std::endl;
-    return 0;
-}
+//go:extern
+func ColorToInt(color Color) int
 ```
 
-# General info
+`testcases/raylib_ffi.go` calls into raylib (the C library) through
+`extern "C"` declarations without opening a window.
 
-* Version: 0.4.0
-* License: MIT
+## Supported standard library
 
-# TODO
+- `fmt`: `Print`, `Println`, `Printf`, `Sprintf`, `Sprint`, `Errorf`
+- `strings`: `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `Join`,
+  `Replace`, `ReplaceAll`, `Split`, `SplitN`, `TrimSpace`
+- `strconv`: `Itoa`, `Atoi`, `ParseFloat`, `ParseInt`
+- `os`: `Exit`, `Stdout`, `Stderr`, `Stdin`
+- `time`: `Sleep` (and the `Duration` constants)
+- `errors`: `New`
+- `math`: `Sqrt`, `Abs`, `Pow`, `Floor`, `Ceil`
+- builtins: `len`, `cap`, `append`, `copy`, `make`, `new`, `delete`,
+  `panic`, `print`, `println`
 
-## Syntactic elements
+## Testing
 
-- [x] backtick quoted strings: <code>`</code> (one level deep only)
-- [x] `iota` (including expressions like `iota * 2` and implicit repetition)
+The end-to-end suite runs every testcase with `go run` and with
+go2cpp + the C++ compiler, and compares the outputs:
 
-## Keywords
+    go test
 
-- [x] `break`
-- [x] `case`
-- [ ] `chan` (buffered channels via a `gochan<T>` shim; no `select`, unbuffered rendezvous approximated)
-- [x] `const`
-- [x] `continue`
-- [x] `default`
-- [x] `defer`
-- [x] `else`
-- [x] `fallthrough`
-- [x] `for`
-- [x] `func`
-- [ ] `go` (detached `std::thread`; no scheduler)
-- [x] `goto`
-- [x] `if`
-- [x] `import` (local packages, single translation unit)
-- [x] `interface` (abstract classes, virtual dispatch; see DIFFERENCES.md)
-- [x] `map` (needs more testing)
-- [x] `package` (partially)
-- [x] `range`
-- [x] `return`
-- [ ] `select`
-- [x] `struct` (needs more testing)
-- [x] `switch`
-- [x] `type` (needs more testing)
-- [x] `var`
-- [x] `package` (name parsed; one package per directory)
+On Windows, point `CXX` at the MinGW compiler first:
 
-## Standard library
+    $env:CXX = "C:\msys64\ucrt64\bin\g++.exe"; go test
 
-- [x] `fmt.Println`
-- [x] `fmt.Print`
-- [x] `fmt.Printf` (variadic; verbs `%v %s %d %f %t %x %g %q`)
-- [x] `fmt.Sprintf` (variadic, mixed argument types)
-- [x] `strings.Contains`
-- [x] `strings.HasPrefix`
-- [x] `strings.HasSuffix`
-- [x] `strings.Index`
-- [x] `strings.Join`
-- [ ] `strings.NewReader`
-- [x] `strings.Replace` / `strings.ReplaceAll`
-- [x] `strings.Split`
-- [x] `strings.SplitN`
-- [x] `strings.TrimSpace`
-- [ ] All the rest
+## General info
 
-One goal is that all code in the standard library should transpile correctly to C++20.
+- Version: 0.1.0
+- License: MIT

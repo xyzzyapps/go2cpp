@@ -1,225 +1,205 @@
-# go2cpp — Software Requirements Specification
+# go2cpp v2 — Software Requirements Specification
 
-Version: 0.4.0 (upstream xyproto/go2cpp, with Windows/MinGW build fix)
+Version: 0.1.0 (typed frontend rewrite)
 License: MIT
 
 ## 1. Overview
 
-go2cpp is a source-to-source compiler (transpiler) that converts a subset of Go
-to C++20 and compiles the generated C++ into a native executable by shelling
-out to an external C++ compiler. The tool itself is a single Go package with no
-third-party dependencies.
+go2cpp is a source-to-source compiler that translates a Go program into a
+single C++20 translation unit and links it into a native executable with an
+external C++ compiler. The v2 frontend is built on the standard library's
+`go/parser` and `go/types`, so it understands real Go syntax and resolves
+every identifier by its semantic object instead of rewriting text.
 
-Intended use: help port parts of Go programs to C++, or write programs from
-scratch in Go and continually verify they can be converted and compiled as C++.
+The intended use is to port parts of Go programs to C++, or to write
+programs in Go and continuously verify that they can be compiled as C++.
+
+The input language level is Go before generics (Go 1.17 syntax).
 
 ## 2. Functional requirements
 
 - FR1: Read a Go source file (argument) or stdin.
-- FR2: Transform the Go source into a single-translation-unit C++20 source.
-- FR3: Format the generated C++ with `clang-format` (Webkit style, column
-  limit 99) unless disabled with `-O`; fall back to unformatted output when
+- FR2: Parse it with `go/parser` and type check it with `go/types`.
+- FR3: Resolve imports in two categories:
+  - local packages: directories containing `.go` files, resolved from the
+    enclosing `go.mod` module root or relative to the importing file; they
+    are parsed and type checked recursively (dependency order, cycle
+    detection);
+  - standard library packages: imported from the host Go installation
+    (`importer.Default()`), with a source-importer fallback.
+- FR4: Reject unsupported syntax with clear diagnostics: channels, `go`
+  statements, `select`, `cgo` (`import "C"`), generic declarations and
+  generic instantiations.
+- FR5: Emit one C++20 translation unit:
+  includes and runtime, type declarations, extern "C" declarations,
+  function prototypes and definitions, globals, interface tables, package
+  init functions, `int main()`.
+- FR6: Format the generated C++ with `clang-format` (Webkit style, column
+  limit 99) unless `-O` is given; fall back to unformatted output when
   clang-format is unavailable.
-- FR4: Compile the generated C++ by piping it to an external compiler
-  (`-x c++ -std=c++2a -O2 -pipe -fPIC -Wfatal-errors -fpermissive
-  -Wno-address-of-temporary -s`).
-- FR5: The C++ compiler is `g++` by default and can be overridden with the
-  `CXX` environment variable (e.g. clang++ from MSYS2 UCRT64).
-- FR6: Write the linked executable to the filename given after `-o`
-  (`go2cpp main.go -o main`); with no output filename, print the generated
-  C++ source to stdout.
-- FR7: On compilation failure, print the generated C++ source and the
-  compiler errors to stdout/stderr and exit non-zero.
-- FR8: Support the Go subset enumerated in README (keywords, simple maps,
-  structs, defer, goto/labels, switch, range loops, iota expressions, strings
-  and fmt stdlib functions, slicing/append, `go` as detached threads, and
-  buffered `chan` via a runtime shim).
-- FR9 (Windows): Produce a runnable executable when the external compiler is
-  a MinGW toolchain (clang++ or g++), which appends `.exe` to extension-less
-  `-o` output names.
-- FR10: The generated program's output must match `go run` output
-  (order-insensitively for map iteration), except for the documented
-  differences in DIFFERENCES.md.
-- FR11: Local package imports are supported: import paths that resolve to a
-  directory with .go files (module-path-relative or file-relative) are
-  transpiled before the importing code with qualifier-prefixed exported
-  identifiers; standard library imports are handled by trigger shims. The
-  result stays a single translation unit.
-- FR12: A package-level `const cpp = ` + raw string constant is emitted
-  verbatim into the generated C++ (after the include block, before the
-  shims), and Go functions whose names are declared in it are not
-  transpiled — the C++ definitions replace them (C++ escape hatch).
-- FR13: Interfaces are supported: `type X interface {` becomes an abstract
-  class with pure virtual methods; structs implementing all methods of an
-  interface inherit it with injected `virtual ... override;` members that
-  forward to generated free functions; interface-typed variables, fields
-  and parameters are pointers; interface-implementing struct literals are
-  rewritten to generated constructor calls. Limitations in DIFFERENCES.md.
+- FR7: Compile the generated C++ with `$CXX` (default `g++`):
+  `-x c++ -std=c++20 -O2 -pipe -Wfatal-errors -o <temp> - -lgc`.
+- FR8: Without an output filename, print the generated C++ to stdout.
+  With `-o <file>`, write the linked executable to `<file>`.
+- FR9: On C++ compilation failure, print the generated source and the
+  compiler diagnostics, then exit non-zero.
+- FR10: The generated program's output must match `go run` (map iteration
+  order excepted), except for the documented differences in DIFFERENCES.md.
+- FR11: FFI, both directions:
+  - calling C: a bodyless function declaration annotated `//go:extern` is
+    emitted as an `extern "C"` prototype with C-friendly types;
+  - exposing Go: a function with a body annotated `//go:export` gets an
+    `extern "C"` wrapper with C-compatible parameter and result types;
+  - linking: `//go:link <flags>` appends flags (for example `-lraylib`) to
+    the C++ compiler command line.
+- FR12: Memory is managed by the Boehm-Demers-Weiser conservative garbage
+  collector (libgc): composite literals behind `&`, `new(T)` and
+  address-taken locals are allocated with `GC_MALLOC`.
+- FR13: Local variables whose address is taken are promoted to GC heap
+  allocations so they can escape the declaring function.
 
 ## 3. Non-functional requirements
 
-- NFR1: Few dependencies — only the Go toolchain is needed to build go2cpp.
-- NFR2: Low complexity, short source code, fast operation.
-- NFR3: Generated code must be C++20 (compilable with g++ or clang++).
+- NFR1: The compiler itself builds with the standard Go toolchain only
+  (no third-party Go dependencies).
+- NFR2: Generated code is C++20 and compiles with g++ or clang++.
+- NFR3: Unsupported constructs fail with a diagnostic, never with silently
+  broken generated code where avoidable.
 
 ## 4. Architecture
 
-Single Go package `main`. Pipeline executed by `main()`:
-
 ```
- .go file / stdin
-        |
-        v
- go2cppFile(filename, source)        (packages.go, file-level pipeline)
-   |- parseImports: split stdlib vs local package imports
-   |- resolvePackageDir: module-path-relative or file-relative directory
-   |- transpilePackage (recursive): prefix exported identifiers, transpile
-   |   with go2cppLines, rewrite pkg.Ident call sites, visited-set dedup
-   |
-   v
- go2cppLines(source)                 (main.go, line-based transformation)
-   |- extractCppBlocks: const cpp raw strings -> verbatim C++ + skipped
-   |   function names (Go fallbacks of those names are skipped entirely)
-   |- scanTypeDecls: interfaces, struct methods, implemented interfaces,
-   |   struct field order (for constructor generation)
-   |- strip comments, track curly depth, skip package/import blocks
-   |- per-line dispatch: func / for / switch / case / if / defer /
-   |   go (goroutine) / chan send/receive/close / var / const (iota) /
-   |   type / map literal / print statements
-   |- WholeProgramReplace + initializeVariables (type/zero-value rewrites,
-   |   fmt.Sprintf/time.Sleep/append renames)
-   |- RewriteSlices (s[a:b] -> _go2cpp_slice, append spread, <-ch -> .recv())
-   |- AddFunctions (ordered shim list: strings*, fmtSprintf, _go2cpp_slice,
-   |   _go2cpp_append, cap, gochan<T>, timeSleep, len, _format_output)
-   |- AddIncludes (scan symbols -> standard #include headers)
-   |- spliceCppBlock: const cpp content inserted after the include block
-        |
-        v
- clang-format (optional, -o)  ->  C++ compiler $CXX (default g++)
-        |                             pipes C++ source via stdin
-        v
- temp file (go2cpp*.exe)  ->  copy to output filename
+ Go file / stdin
+      |
+      v
+ loader.go: go/parser  ──>  ast.File
+      |
+      v
+ loader.go: go/types Config.Check (per package)
+      |- Import(path):
+      |    local dir? ──> parse + check recursively (units appended deps first)
+      |    else ──────> importer.Default() (stdlib export data)
+      |- types.Info: Types, Defs, Uses, Selections, Implicits, Scopes, Instances
+      |
+      v
+ ffi.go: scan //go:extern and //go:export directives
+      |
+      v
+ emit.go: emitProgram (program layout, type mapping, names, anon structs)
+      |- emitTypes   (forward decls, interface structs/itabs, aliases, structs)
+      |- emitConsts  (constant values from go/types)
+      |- emitExterns (extern "C" prototypes)
+      |- emitGlobals (zero-initialized declarations)
+      |- emitProtos  (function prototypes)
+      |- emitFuncs   (captured first: bodies request itabs)
+      |    stmt.go   (control flow, switch desugaring, defer, declarations)
+      |    expr.go   (calls, builtins, conversions, literals, closures)
+      |    decl.go   (functions, itab instances and thunks, exports)
+      |- emitItabs   (interface table instances spliced before the bodies)
+      |- emitInits   (package init: var initializers + user init())
+      |- emitMain    (GC_INIT, package inits, user main)
+      |
+      v
+ runtime.go: C++ runtime (Boehm GC, go_slice, go_format, fmt shims,
+             defer chain, panic, interfaces, stdlib shims)
+      |
+      v
+ clang-format (optional) -> $CXX (g++) -lgc -> executable
 ```
-
-The whole-program passes (WholeProgramReplace, RewriteSlices,
-AddFunctions, AddIncludes) run once, on the combined output of all
-transpiled packages plus the main file, so shims and includes are never
-duplicated.
 
 ### 4.1 Files
 
-| File          | Responsibility |
-|---------------|----------------|
-| `main.go`     | Transpiler core: line dispatcher `go2cppLines()`, statement transformers, C++ escape hatch (`extractCppBlocks`, `spliceCppBlock`), runtime shims, includes, CLI |
-| `packages.go` | Imports and local packages: `go2cppFile()`, import parsing, module resolution, identifier prefixing, single-TU assembly |
-| `main.go` (interface support) | Pre-scan (`scanTypeDecls`), method declarations, virtual override injection, interface variable tracking, struct-literal constructor rewriting |
-| `strutils.go` | String helpers: `lastchar`, `has`, `splitAtAndTrim` |
-| `intutils.go` | Number helpers: `isNum`, `trailingNumber` |
-| `main_test.go`| End-to-end tests: for every testcase, compare `go run` output with the go2cpp+compiler binary |
-| `testcases/`  | Go sample programs used by the tests, incl. `importpkg/` (multi-package) |
+| File | Responsibility |
+|---|---|
+| `main.go` | CLI, pipeline driver, clang-format and C++ compiler invocation |
+| `loader.go` | Parsing, package resolution, `go/types` checking, syntax gate |
+| `emit.go` | Emitter core: names, type mapping, program layout, type section |
+| `decl.go` | Function/method emission, interface table instances, exports |
+| `stmt.go` | Statement emission (if/for/range/switch/goto/defer/decls) |
+| `expr.go` | Expression emission (calls, builtins, conversions, literals) |
+| `ffi.go` | `//go:extern` / `//go:export` directive scanning |
+| `runtime.go` | The embedded C++ runtime |
+| `main_test.go` | End-to-end tests: `go run` vs compiled binary per testcase |
+| `testcases/` | Go sample programs used by the tests |
 
-### 4.2 Key transformers in main.go
+### 4.2 Type mapping
 
-- `FunctionSignature` — Go func to `auto name(args) -> rettype {`; multiple
-  return values become `std::tuple`; `main` returns `int`.
-- `ForLoop` — range loops over lists (`std::size` counting loop), maps
-  (structured bindings), and C-style/endless loops.
-- `PrintStatement` — `fmt.Println/Print` to `std::cout`/`std::cerr` chains
-  with `_format_output`; `fmt.Printf`/`fmt.Sprintf` to the variadic
-  `fmtSprintf` shim; `fmt.Fprintf` falls back to C `fprintf`.
-- `VarDeclarations`, `TypeDeclaration` (Go struct -> `class X { public:`),
-  `ConstDeclaration` (with full iota support: expressions, implicit
-  repetition of the previous expression), `HashElements` (Go map
-  literal -> `std::unordered_map` initializer list).
-- `DeferCall` — defer to `std::shared_ptr<void>` custom-deleter lambda.
-- `go` statements — plain calls to `std::thread(f, args).detach()`;
-  multiline anonymous goroutines to thread lambdas.
-- Channels — `make(chan T[, n])` to `gochan<T>(n)`, `ch <- v` to
-  `ch.send(v)`, `v := <-ch` to `ch.recv()`, `v, ok := <-ch` to
-  `ch.recv2()`, `close(ch)` to `ch.close()`.
-- `RewriteSlices` — regex pass rewriting `s[a:b]`/`s[a:]`/`s[:b]` to
-  `_go2cpp_slice(s, a, b)`, `append(x, y...)` to `_go2cpp_appendSpread`, and
-  remaining `<-ch` receives to `.recv()` calls.
-- `Switch`/`Case` — switch desugared to `if/else if` chains on a saved
-  expression; `goto`/labels pass through with a `_l__` prefix policy.
-- `TypeReplace` — Go type to C++ type mapping (`string` -> `std::string`,
-  `float64` -> `double`, `int32` -> `std::int32_t`, `[]T` -> `std::vector<T>`,
-  `chan T` -> `gochan<T>`, etc.).
-- `AddFunctions` — an **ordered list** of trigger/code pairs (ShimCode);
-  when the trigger is found in the output, the C++ shim is prepended and the
-  trigger name is renamed (dots removed). Order matters: shims that call
-  other shims come after their dependencies.
+| Go | C++ |
+|---|---|
+| `bool` | `bool` |
+| `int` / `uint` | `std::int64_t` / `std::uint64_t` (64-bit like Go on amd64) |
+| `intN` / `uintN` | `std::intN_t` / `std::uintN_t` |
+| `byte` / `rune` | `std::uint8_t` / `std::int32_t` |
+| `float32` / `float64` | `float` / `double` |
+| `string` | `std::string` |
+| `[]T` | `go_slice<T>` (shared backing array, len, cap) |
+| `[N]T` | `std::array<T, N>` |
+| `map[K]V` | `std::unordered_map<K, V>` |
+| `*T` | `T*` (GC allocated pointee when created by `&`/`new`) |
+| `func(...) ...` | `std::function<Ret(Args...)>` |
+| struct | `struct` with fields and a Go-style `_str()` method |
+| interface | `{ void* data; const itab_I* tab; }` fat pointer |
+| multiple returns | `std::tuple<...>` |
+| named types | `using` alias or struct definition |
 
-### 4.3 Global state
+### 4.3 Naming
 
-`switchExpressionCounter`, `deferCounter`, `labelCounter`, `iotaNumber`,
-`iotaFirstLine`, `lastConstExpr`, `firstCase`, `switchLabel`,
-`unfinishedDeferFunction` — module-level counters and flags shared by the
-transformers (single-threaded by design).
+- Package-level objects: `<package>_<Name>`, e.g. `utils_Max`.
+- Methods: `<package>_<Type>_<Method>`, e.g. `main__Rect_Area`.
+- Interface tables: `_itab_<concrete>_<interface>`, thunks
+  `_thunk_<concrete>_<interface>_<n>`.
+- Locals: original name, renamed with `_2`, `_3` suffixes on shadowing.
 
-### 4.4 CLI and environment
+### 4.4 Global state
 
-```
-go2cpp [--version] [--help]
-go2cpp <file.go> [-o | -O] [output-filename]
-```
+The emitter is single threaded. Per-function state (function context,
+local names, temporaries, branch targets) is saved and restored around
+nested function literals. Interface table requests are collected during
+body emission and emitted before the bodies that reference them.
 
-- `-o` format with clang-format (default), `-O` skip formatting.
-- `CXX` — override the C++ compiler used for the generated code.
-- `clang-format` must be on PATH for formatting (graceful fallback).
-
-## 5. Windows / MinGW notes
-
-MinGW clang++/g++ append `.exe` when the `-o` link output has no extension.
-go2cpp therefore creates its temporary file with the pattern `go2cpp*.exe`
-(`ioutil.TempFile("", "go2cpp*.exe")`) so the compiler writes to the exact
-name that is read back and copied to the output file. Without this, the tool
-produces 0-byte executables and orphans `go2cpp*.exe` files in TMP.
-
-Verified toolchain: MSYS2 UCRT64 clang 22.1.4
-(`C:\msys64\ucrt64\bin\clang++.exe`), clang-format 22.1.4, Go 1.26.1.
-All 57 testcases (including the multi-package `importpkg`, the C++
-interop `cpp_call` and the `interfaces` testcase) produce output identical
-to `go run`, and `go test` passes on Windows.
-
-Additional Windows notes:
-
-* When `C:\msys64\ucrt64\bin` is prepended to PATH, MSYS2's own trimmed
-  `go.exe` shadows the system Go; use the full path to the Go binary for
-  `go run` comparisons.
-* The MinGW C++ runtime writes `\r\n` in text mode while Go writes `\n`;
-  the test suite normalizes line endings before comparing.
-* Generated executables link the MinGW runtime DLLs dynamically
-  (`libstdc++-6.dll` and friends); the compiler `bin` directory must be on
-  PATH to run them. The test harness adds the `CXX` directory to the child
-  PATH when running compiled binaries.
-* MSYS2 packages a trimmed Go in `ucrt64/bin`; `go test` must run with the
-  real Go toolchain on PATH.
-
-## 6. Build and verification
+## 5. CLI
 
 ```
-go build          # builds go2cpp(.exe)
-go test           # end-to-end: go run vs go2cpp+compiler for every testcase
+go2cpp [options] [file.go]
+
+-o [output]   format with clang-format (default) and compile to output
+-O            do not format
+--version     print the version
+--help        print usage
 ```
 
-The test suite resolves the go2cpp binary and testcase executables in a
-platform-aware way (`go2cppBinary`, `testcaseBinary`), removes binaries with
-`os.Remove`, and normalizes CRLF line endings, so it runs on both Linux and
-Windows. On Windows, set `CXX` to the MinGW clang++/g++ full path:
+`CXX` overrides the C++ compiler (default `g++`). `clang-format` must be
+on PATH for formatting.
+
+## 6. FFI
 
 ```
-$env:CXX = "C:\msys64\ucrt64\bin\clang++.exe"; go test
+ //go:extern
+ func puts(s string) int        // C provides puts
+
+ //go:export
+ func Add(a, b int) int { ... } // extern "C" int Add(int, int)
 ```
 
-## 7. Known limitations
+Extern type mapping: `int`/`uint` become C `int`/`unsigned int`,
+`int64`/`uint64` become `std::int64_t`/`std::uint64_t`, `string` becomes
+`const char*` (a temporary NUL-terminated copy is passed), `*byte` becomes
+`char*`, other types map like the normal type mapping.
 
-- Only simple code samples are supported; see DIFFERENCES.md for the full
-  list of supported features and semantic differences (slices are copies,
-  `defer` is block-scoped, goroutines are detached threads, `chan` is a
-  buffered shim, `select`/`interface` are unsupported, local packages have
-  no import cycles or dot imports).
-- No plan for full `import` support yet (see README TODO).
-- The line-based transformer keeps global mutable state and is not
-  concurrency-safe.
-- Map iteration order differs between Go and C++ (tests compare unordered).
+## 7. Build and verification
+
+```
+go build
+$env:CXX = "C:\msys64\ucrt64\bin\g++.exe"; go test
+```
+
+Dependencies for the generated code: a C++20 compiler and libgc
+(MSYS2: `mingw-w64-ucrt-x86_64-gc`), plus clang-format for formatting.
+
+## 8. Known limitations
+
+See DIFFERENCES.md. Summary: no goroutines/channels/select, no generics,
+no full standard library, map values have value semantics, closures that
+escape their scope capture by reference, `recover` is incomplete, no
+type switches, no interface-to-interface conversion, package-level
+initializers run in declaration order.
